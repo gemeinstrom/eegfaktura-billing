@@ -35,6 +35,7 @@ public class BillingService {
 
 
     public static final String ZAEHLPUNKTGEBUEHR_TEXT = "Zählpunktgebühr";
+    /** Text of the joining fee item when the tariff has none (the fixed text until platform#260). */
     public static final String JOINING_FEE_TEXT = "Beitrittsgebühr";
     static final String NO_ALLOCATIONS_TEXT = "Keine Energiemengen für die Abrechnung übergeben – bitte die Seite"
             + " neu laden und die Energiedaten des Zeitraums laden.";
@@ -42,10 +43,10 @@ public class BillingService {
             + " nur ein Jahr, Halbjahr, Quartal oder Monat.";
     static final String NO_MATCHING_ALLOCATIONS_TEXT = "Keine der übergebenen Energiemengen passt zu einem"
             + " Mitglied/Zählpunkt der Stammdaten – es wurde kein Beleg erstellt.";
-    static final String NO_BILLING_FOR_AREA_TEXT = "Für Peer-to-Peer und Eigenversorgung ist in eegfaktura keine"
-            + " Abrechnung vorgesehen.";
-    // Gemeinschaftstypen ohne Abrechnung (base.eeg.area, platform#229)
-    static final Set<String> AREAS_WITHOUT_BILLING = Set.of("P2P", "EVA");
+    public static final String PREVIEW_ONLY_FOR_AREA_TEXT = "Für Peer-to-Peer und Eigenversorgung erstellt eegfaktura nur"
+            + " eine Vorschau, keine endgültige Abrechnung.";
+    // Gemeinschaftstypen mit Vorschau, aber ohne endgueltigen Lauf (base.eeg.area; platform#229, seit platform#255)
+    static final Set<String> AREAS_PREVIEW_ONLY = Set.of("P2P", "EVA");
     private final BillingMasterdataRepository billingMasterdataRepository;
     private final BillingDocumentNumberGenerator billingDocumentNumberGenerator;
     private final BillingRunRepository billingRunRepository;
@@ -94,14 +95,16 @@ public class BillingService {
     @Transactional
     public BillingRun acceptBillingRun(DoBillingParams doBillingParams) {
 
-        // Peer-to-Peer und Eigenversorgung rechnet eegfaktura nicht ab: ablehnen, bevor ein Lauf angelegt
-        // wird, Vorschau wie endgueltig (platform#229). tenant.id kommt aus dem MDC (LogContextFilter).
-        Optional<String> areaWithoutBilling = billingMasterdataRepository.findFirstByTenantIdIgnoreCaseAndEegAreaIn(
-                doBillingParams.getTenantId(), AREAS_WITHOUT_BILLING).map(BillingMasterdata::getEegArea);
-        if (areaWithoutBilling.isPresent()) {
-            log.atWarn().addKeyValue(LogFields.EVENT_ACTION, "billing.run.refused")
-                    .log("Billing run refused: community type {} is not billed in eegfaktura", areaWithoutBilling.get());
-            throw new IllegalArgumentException(NO_BILLING_FOR_AREA_TEXT);
+        // Peer-to-Peer und Eigenversorgung: nur Vorschau ("Vorlage-Rechnungen"), ein endgueltiger Lauf wird
+        // abgelehnt, bevor er angelegt wird (platform#229, platform#255). tenant.id kommt aus dem MDC (LogContextFilter).
+        if (!doBillingParams.isPreview()) {
+            Optional<String> previewOnlyArea = billingMasterdataRepository.findFirstByTenantIdIgnoreCaseAndEegAreaIn(
+                    doBillingParams.getTenantId(), AREAS_PREVIEW_ONLY).map(BillingMasterdata::getEegArea);
+            if (previewOnlyArea.isPresent()) {
+                log.atWarn().addKeyValue(LogFields.EVENT_ACTION, "billing_run.refused")
+                        .log("Final billing run refused: community type {} gets a preview only", previewOnlyArea.get());
+                throw new IllegalArgumentException(PREVIEW_ONLY_FOR_AREA_TEXT);
+            }
         }
 
         // Ohne Energiemengen gibt es nichts abzurechnen: ablehnen, bevor ein Lauf angelegt wird (platform#189)
@@ -180,11 +183,8 @@ public class BillingService {
         if (months.isEmpty()) {
             throw new IllegalArgumentException(UNKNOWN_PERIOD_TEXT);
         }
-        for (BillingRun run : billingRunRepository.findByTenantIdIgnoreCaseAndRunStatus(
-                doBillingParams.getTenantId(), BillingRunStatus.DONE)) {
-            boolean overlaps = ClearingPeriodMonths.of(run.getClearingPeriodIdentifier())
-                    .filter(months.get()::overlaps).isPresent();
-            if (overlaps && billingDocumentRepository.existsByBillingRunId(run.getId())) {
+        for (BillingRun run : billingRunRepository.findFinalRunsWithDocuments(doBillingParams.getTenantId())) {
+            if (ClearingPeriodMonths.of(run.getClearingPeriodIdentifier()).filter(months.get()::overlaps).isPresent()) {
                 throw new BillingPeriodOverlapException(String.format("Für den Zeitraum %s ist schon eine"
                                 + " Abrechnung abgeschlossen. Ein weiterer Lauf würde dieselbe Energie doppelt abrechnen.",
                         ClearingPeriodIdentifierTool.asText(run.getClearingPeriodIdentifier())));
@@ -238,20 +238,8 @@ public class BillingService {
     }
 
     /**
-     * Synchrone Komposition aus Annahme + Berechnung - fuer Tests und
-     * interne Aufrufer. Der asynchrone Pfad laeuft ueber acceptBillingRun /
-     * claimBillingRun / BillingRunLauncher.
-     */
-    @Transactional
-    public DoBillingResults doBilling(DoBillingParams doBillingParams) {
-        BillingRun billingRun = acceptBillingRun(doBillingParams);
-        return executeBillingRun(billingRun.getId(), doBillingParams);
-    }
-
-    /**
-     * Rechen-Teil des Abrechnungslaufs (laeuft asynchron im Launcher bzw.
-     * synchron via doBilling). Exceptions propagieren - der fruehere
-     * catch-all lebt jetzt im BillingRunLauncher (-> Status FAILED).
+     * Rechen-Teil des Abrechnungslaufs (laeuft asynchron im Launcher).
+     * Exceptions propagieren - der fruehere catch-all lebt jetzt im BillingRunLauncher (-> Status FAILED).
      */
     @Transactional
     public DoBillingResults executeBillingRun(UUID billingRunId, DoBillingParams doBillingParams) {
@@ -359,11 +347,9 @@ public class BillingService {
         ParticipantAmount participantAmount = new ParticipantAmount();
         participantAmount.setId(UUID.fromString(firstBillingMasterdata.getParticipantId()));
 
-        // ZP-Bezeichnungen fuer die Block-Kopfzeilen im PDF (je Zaehlpunkt ein Block)
-        Map<String, String> meteringPointNames = billingMasterdataList.stream()
-                .collect(Collectors.toMap(BillingMasterdata::getMeteringPointId,
-                        m -> StringUtils.defaultString(m.getMeteringEquipmentName()),
-                        (a, b) -> a));
+        // Stammdaten je ZP fuer die Block-Kopfzeilen im PDF (je Zaehlpunkt ein Block)
+        Map<String, BillingMasterdata> meteringPoints = billingMasterdataList.stream()
+                .collect(Collectors.toMap(BillingMasterdata::getMeteringPointId, m -> m, (a, b) -> a));
 
         // (1) Energiepositionen beider Belegarten zuerst: ob die Beitrittsgebuehr faellig ist, haengt
         // davon ab, ob das Mitglied in diesem Lauf Energie (Bezug oder Einspeisung) abgerechnet bekommt.
@@ -408,9 +394,7 @@ public class BillingService {
                     invoiceItems,
                     StringUtils.defaultIfBlank(firstBillingMasterdata.getTariffParticipantFeeName(),
                             "Mitgliedsbeitrag"),
-                    StringUtils.isNotEmpty(documentText)
-                            ? documentText.replace("##", "\n")
-                            : documentText,
+                    lineBreaks(documentText),
                     firstBillingMasterdata.getTariffParticipantFeeName(),
                     firstBillingMasterdata.getTariffParticipantFee(),
                     firstBillingMasterdata.getTariffParticipantFeeDiscount(),
@@ -436,7 +420,7 @@ public class BillingService {
             if (!BigDecimalTools.isNullOrZero(invoice.getGrossAmountInEuro())) {
                 createAndAddDocumentNumber(invoice, firstBillingMasterdata, doBillingParams);
                 saveInRun(invoice, invoiceItems, billingRun);
-                billingPdfService.createAndSavePDF(invoice, invoiceItems, meteringPointNames,
+                billingPdfService.createAndSavePDF(invoice, invoiceItems, meteringPoints,
                         doBillingParams.getBillingConfig().getHeaderImageFileDataId(),
                         doBillingParams.getBillingConfig().getFooterImageFileDataId(),
                         doBillingParams.isPreview());
@@ -451,7 +435,7 @@ public class BillingService {
             if (!BigDecimalTools.isNullOrZero(producerDocument.getGrossAmountInEuro())) {
                 createAndAddDocumentNumber(producerDocument, firstBillingMasterdata, doBillingParams);
                 saveInRun(producerDocument, creditNotesItems, billingRun);
-                billingPdfService.createAndSavePDF(producerDocument, creditNotesItems, meteringPointNames,
+                billingPdfService.createAndSavePDF(producerDocument, creditNotesItems, meteringPoints,
                         doBillingParams.getBillingConfig().getHeaderImageFileDataId(),
                         doBillingParams.getBillingConfig().getFooterImageFileDataId(), doBillingParams.isPreview());
             }
@@ -494,17 +478,10 @@ public class BillingService {
         });
 
         final String footerText = doBillingParams.getBillingConfig().getFooterText();
-        billingDocument.setFooterText(StringUtils.isNotEmpty(footerText)
-            ? footerText.replace("##", "\n") : footerText);
-
-        final String beforeItemsText = billingDocument.getBeforeItemsText();
-        billingDocument.setBeforeItemsText(StringUtils.isNotEmpty(beforeItemsText) ? beforeItemsText.replace("##", "\n"): beforeItemsText);
-
-        final String afterItemsText = billingDocument.getAfterItemsText();
-        billingDocument.setAfterItemsText(StringUtils.isNotEmpty(afterItemsText) ? afterItemsText.replace("##", "\n") : afterItemsText);
-
-        final String itemsText = billingDocument.getTermsText();
-        billingDocument.setTermsText(StringUtils.isNotEmpty(itemsText) ? itemsText.replace("##", "\n") : itemsText);
+        billingDocument.setFooterText(lineBreaks(footerText));
+        billingDocument.setBeforeItemsText(lineBreaks(billingDocument.getBeforeItemsText()));
+        billingDocument.setAfterItemsText(lineBreaks(billingDocument.getAfterItemsText()));
+        billingDocument.setTermsText(lineBreaks(billingDocument.getTermsText()));
 
         billingDocument.setIssuerName(billingMasterdata.getEecName());
         billingDocument.setIssuerAddressLine1(billingMasterdata.getEecStreet());
@@ -512,9 +489,13 @@ public class BillingService {
                 billingMasterdata.getEecZipCode(), billingMasterdata.getEecCity()));
         billingDocument.setIssuerTaxId(billingMasterdata.getEecTaxId());
         billingDocument.setIssuerVatId(billingMasterdata.getEecVatId());
+        // platform#263: the label follows the legal form; the number is printed as stored
         billingDocument.setIssuerCompanyRegisterNumber(billingMasterdata.getEecCompanyRegisterNumber());
+        billingDocument.setIssuerLegalForm(billingMasterdata.getEegLegal());
         billingDocument.setIssuerMail(billingMasterdata.getEecEmail());
-        billingDocument.setIssuerPhone(billingMasterdata.getEecPhone());
+        // platform#305: the EEG can switch its phone number off on new documents (and so in the mail contact block)
+        billingDocument.setIssuerPhone(doBillingParams.getBillingConfig().isPrintIssuerPhone()
+                ? billingMasterdata.getEecPhone() : null);
         billingDocument.setIssuerBankName(billingMasterdata.getEecBankName());
         billingDocument.setIssuerBankIBAN(billingMasterdata.getEecBankIban());
         billingDocument.setIssuerBankOwner(billingMasterdata.getEecBankOwner());
@@ -788,6 +769,37 @@ public class BillingService {
         public ZvtContractViolationException(String message) { super(message); }
     }
 
+    /** The text with its "##" as line breaks (the stored form of multi-line texts). */
+    private static String lineBreaks(String text) {
+        return StringUtils.isNotEmpty(text) ? text.replace("##", "\n") : text;
+    }
+
+    /** {@code percent} % of {@code value}, rounded to cents. */
+    private static BigDecimal percentOf(BigDecimal value, BigDecimal percent) {
+        return value.multiply(percent.divide(BigDecimal.valueOf(100.0))).setScale(2, RoundingMode.HALF_UP);
+    }
+
+    /** The rate an item carries: 0 % when the position has no VAT, not the rate left over in the tariff. */
+    private static BigDecimal vatRate(boolean useVat, BigDecimal vatPercent) {
+        return useVat ? BigDecimalTools.makeZeroIfNull(vatPercent) : BigDecimal.ZERO;
+    }
+
+    private static BigDecimal vatAmount(boolean useVat, BigDecimal netValue, BigDecimal vatPercent) {
+        return useVat ? percentOf(netValue, vatPercent) : BigDecimal.ZERO;
+    }
+
+    /** The amounts every kind of item carries, then the item belongs to the document. */
+    private static void addItem(BillingDocument billingDocument, List<BillingDocumentItem> billingDocumentItems,
+                                BillingDocumentItem item, BigDecimal netValue, BigDecimal vatPercent,
+                                BigDecimal vatEuro, BigDecimal grossValue) {
+        item.setNetValue(netValue);
+        item.setVatPercent(vatPercent);
+        item.setVatValueInEuro(vatEuro);
+        item.setGrossValue(grossValue);
+        item.setBillingDocument(billingDocument);
+        billingDocumentItems.add(item);
+    }
+
     /**
      * Erzeugt eine Energie-Position (Einfach: genau eine je ZP; ZVT: eine je
      * Bucket). Rabatt/USt/Rundung je Position wie bisher; freie kWh nur im
@@ -809,9 +821,7 @@ public class BillingService {
         newBillingDocumentItem.setText(timeWindowLabel == null
                 ? buildItemText(billingMasterdata)
                 : buildItemText(billingMasterdata) + "\n" + timeWindowLabel);
-        final String documentText = billingMasterdata.getTariffText();
-        newBillingDocumentItem.setDocumentText(StringUtils.isNotEmpty(documentText) ?
-                documentText.replace("##", "\n"): documentText);
+        newBillingDocumentItem.setDocumentText(lineBreaks(billingMasterdata.getTariffText()));
         newBillingDocumentItem.setTariffName(billingMasterdata.getTariffName());
         newBillingDocumentItem.setTariffId(billingMasterdata.getTariffId());
         newBillingDocumentItem.setTariffVersion(billingMasterdata.getTariffVersion());
@@ -838,17 +848,11 @@ public class BillingService {
         BigDecimal discountPercent = BigDecimalTools.makeZeroIfNull(billingMasterdata.getTariffDiscount());
         BigDecimal netValue = amount.multiply(tariffPpuInCent).divide(BigDecimal.valueOf(100.0))
                 .setScale(2, RoundingMode.HALF_UP);
-        BigDecimal discountValue = netValue.multiply(discountPercent.divide(BigDecimal.valueOf(100.0)))
-                .setScale(2, RoundingMode.HALF_UP);
-        netValue = netValue.subtract(discountValue);
+        netValue = netValue.subtract(percentOf(netValue, discountPercent));
         // „USt nein“: die Position traegt 0 %, nicht den im Tarif stehengebliebenen Satz (261027-mm1)
-        BigDecimal vatPercent = billingMasterdata.getTariffUseVat()
-                ? BigDecimalTools.makeZeroIfNull(billingMasterdata.getTariffVatInPercent()) : BigDecimal.ZERO;
-        BigDecimal vatEuro = BigDecimal.valueOf(0);
-        if (billingMasterdata.getTariffUseVat()) {
-            vatEuro = netValue.multiply(vatPercent.divide(BigDecimal.valueOf(100.0)))
-                    .setScale(2, RoundingMode.HALF_UP);
-        }
+        boolean useVat = billingMasterdata.getTariffUseVat();
+        BigDecimal vatPercent = vatRate(useVat, billingMasterdata.getTariffVatInPercent());
+        BigDecimal vatEuro = vatAmount(useVat, netValue, vatPercent);
         BigDecimal grossValue = netValue.add(vatEuro);
 
         // Nullpositionen (0 €) werden i.d.R. unterdrueckt. ZVT-Positionen mit Energie bleiben
@@ -858,14 +862,8 @@ public class BillingService {
         newBillingDocumentItem.setAmount(amount);
         newBillingDocumentItem.setPricePerUnit(tariffPpuInCent);
         newBillingDocumentItem.setDiscountPercent(discountPercent);
-        newBillingDocumentItem.setVatPercent(vatPercent);
-        newBillingDocumentItem.setNetValue(netValue);
-        newBillingDocumentItem.setVatValueInEuro(vatEuro);
-        newBillingDocumentItem.setGrossValue(grossValue);
-        newBillingDocumentItem.setBillingDocument(billingDocument);
-
-        billingDocumentItems.add(newBillingDocumentItem);
-
+        addItem(billingDocument, billingDocumentItems, newBillingDocumentItem, netValue, vatPercent, vatEuro,
+                grossValue);
     }
 
     /**
@@ -887,15 +885,10 @@ public class BillingService {
         BillingDocumentItem newBillingDocumentItem = new BillingDocumentItem();
 
         BigDecimal discountPercentSafe = BigDecimalTools.makeZeroIfNull(discountPercent);
-        BigDecimal discountValue = price.multiply(discountPercentSafe.divide(BigDecimal.valueOf(100.0)))
-                .setScale(2, RoundingMode.HALF_UP);
-        BigDecimal netValue = price.subtract(discountValue);
+        BigDecimal netValue = price.subtract(percentOf(price, discountPercentSafe));
         // „USt nein“: 0 % statt des stehengebliebenen Satzes (261027-mm1)
-        BigDecimal vatPercentSafe = useVat ? BigDecimalTools.makeZeroIfNull(vatPercent) : BigDecimal.ZERO;
-        BigDecimal vatEuro = useVat ? netValue
-                .multiply(vatPercentSafe.divide(BigDecimal.valueOf(100.0)))
-                .setScale(2, RoundingMode.HALF_UP)
-                    : BigDecimal.valueOf(0);
+        BigDecimal vatPercentSafe = vatRate(useVat, vatPercent);
+        BigDecimal vatEuro = vatAmount(useVat, netValue, vatPercentSafe);
         BigDecimal grossValue = netValue.add(vatEuro);
 
         if (BigDecimalTools.isNullOrZero(grossValue)) return; // Keine Nullposition!
@@ -908,14 +901,36 @@ public class BillingService {
         newBillingDocumentItem.setPricePerUnit(price);
         newBillingDocumentItem.setPpuUnit("€");
         newBillingDocumentItem.setDiscountPercent(discountPercentSafe);
-        newBillingDocumentItem.setNetValue(netValue);
-        newBillingDocumentItem.setVatPercent(vatPercentSafe);
-        newBillingDocumentItem.setVatValueInEuro(vatEuro);
-        newBillingDocumentItem.setGrossValue(grossValue);
-        newBillingDocumentItem.setBillingDocument(billingDocument);
+        addItem(billingDocument, billingDocumentItems, newBillingDocumentItem, netValue, vatPercentSafe, vatEuro,
+                grossValue);
+    }
 
-        billingDocumentItems.add(newBillingDocumentItem);
+    /**
+     * The kind of an item, for every output (PDF, export, participant amounts): its stored item type decides. Only
+     * for items without one (written before V1_18 or by an older image) a metering point fee by its text, an energy
+     * item by its metering point, else the participant fee. A participant fee the community names „Zählpunktgebühr…“
+     * stays a participant fee (CQ 261205-mm2). The joining-fee history applies the same
+     * rule in SQL ({@code BillingDocumentRepository.findEnergyBilledParticipants}): type first, text only for items
+     * without a type.
+     */
+    public static BillingDocumentItemType itemKind(BillingDocumentItem item) {
+        if (item.getItemType() != null) {
+            return item.getItemType();
+        }
+        if (item.getText() != null && item.getText().startsWith(ZAEHLPUNKTGEBUEHR_TEXT)) {
+            return BillingDocumentItemType.METERING_POINT_FEE;
+        }
+        return item.getMeteringPointId() != null ? BillingDocumentItemType.ENERGY
+                : BillingDocumentItemType.PARTICIPANT_FEE;
+    }
 
+    /**
+     * An energy item with a kWh amount (PDF, export). An item without item type also needs a metering point type
+     * (the rule used until V1_18).
+     */
+    public static boolean isEnergyItem(BillingDocumentItem item) {
+        return itemKind(item) == BillingDocumentItemType.ENERGY
+                && (item.getItemType() != null || item.getMeteringPointType() != null);
     }
 
     /**
@@ -946,36 +961,26 @@ public class BillingService {
         BillingDocumentItem newBillingDocumentItem = new BillingDocumentItem();
 
         // „USt nein“: 0 % statt des stehengebliebenen Satzes (261027-mm1)
-        BigDecimal vatPercentSafe = useVat ? BigDecimalTools.makeZeroIfNull(vatPercent) : BigDecimal.ZERO;
-        BigDecimal vatEuro = useVat ? pricePerMeter
-                .multiply(vatPercentSafe.divide(BigDecimal.valueOf(100.0)))
-                .setScale(2, RoundingMode.HALF_UP)
-                : BigDecimal.ZERO;
+        BigDecimal vatPercentSafe = vatRate(useVat, vatPercent);
+        BigDecimal vatEuro = vatAmount(useVat, pricePerMeter, vatPercentSafe);
         BigDecimal grossValue = pricePerMeter.add(vatEuro);
 
         if (BigDecimalTools.isNullOrZero(grossValue)) return; // Keine Nullposition!
 
-        // Gruppierungsschluessel fuer die ZP-Bloecke im PDF; ParticipantAmountService
-        // nimmt Gebuehren-Items weiterhin per Text-Prefix aus den Energie-Betraegen aus.
+        // Gruppierungsschluessel fuer die ZP-Bloecke im PDF; die Positionsart sagt itemKind.
+        // Der ZP-Typ fuellt die Export-Spalte "Pos. Zählpunkttyp"; kWh-Ausgaben fragen isEnergyItem.
         newBillingDocumentItem.setItemType(BillingDocumentItemType.METERING_POINT_FEE);
         newBillingDocumentItem.setMeteringPointId(billingMasterdata.getMeteringPointId());
+        newBillingDocumentItem.setMeteringPointType(billingMasterdata.getMeteringPointType());
         newBillingDocumentItem.setText(String.format(ZAEHLPUNKTGEBUEHR_TEXT + ": %s", billingMasterdata.getMeteringPointId()));
-        final String documentText = billingMasterdata.getTariffMeteringPointFeeText();
-        newBillingDocumentItem.setDocumentText(StringUtils.isNotEmpty(documentText) ?
-                documentText.replace("##", "\n"): documentText);
+        newBillingDocumentItem.setDocumentText(lineBreaks(billingMasterdata.getTariffMeteringPointFeeText()));
         newBillingDocumentItem.setTariffName(ZAEHLPUNKTGEBUEHR_TEXT);
         newBillingDocumentItem.setAmount(BigDecimal.ONE);
         newBillingDocumentItem.setPricePerUnit(pricePerMeter);
         newBillingDocumentItem.setDiscountPercent(BigDecimal.ZERO);
         newBillingDocumentItem.setPpuUnit("€");
-        newBillingDocumentItem.setNetValue(pricePerMeter);
-        newBillingDocumentItem.setVatPercent(vatPercentSafe);
-        newBillingDocumentItem.setVatValueInEuro(vatEuro);
-        newBillingDocumentItem.setGrossValue(grossValue);
-        newBillingDocumentItem.setBillingDocument(billingDocument);
-
-        billingDocumentItems.add(newBillingDocumentItem);
-
+        addItem(billingDocument, billingDocumentItems, newBillingDocumentItem, pricePerMeter, vatPercentSafe, vatEuro,
+                grossValue);
     }
 
     /**
@@ -993,13 +998,16 @@ public class BillingService {
                 && (firstEnergyBilling || joiningFeeHistory.requested().contains(participantId));
     }
 
-    /** Position „Beitrittsgebühr“: Tarifstand beim Abrechnen, kein Rabatt, eigene USt-Einstellung. */
+    /**
+     * Position der Beitrittsgebühr: Tarifstand beim Abrechnen (Betrag und Bezeichnung), kein Rabatt, eigene
+     * USt-Einstellung. Die Positionsart JOINING_FEE, nicht der Text, sagt, dass die Gebühr verrechnet ist.
+     */
     private void createJoiningFeeItem(BillingDocument invoice, List<BillingDocumentItem> invoiceItems,
                                       BillingMasterdata billingMasterdata) {
         createCustomBillingDocumentItem(
                 invoice,
                 invoiceItems,
-                JOINING_FEE_TEXT,
+                StringUtils.defaultIfBlank(billingMasterdata.getTariffJoiningFeeText(), JOINING_FEE_TEXT),
                 null,
                 billingMasterdata.getTariffParticipantFeeName(),
                 billingMasterdata.getTariffJoiningFee(),

@@ -6,7 +6,237 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and
 versioning follows the deployment release tags. Detailed diffs stay in the `git log`;
 this changelog highlights the changes relevant for overview and operations.
 
+Changes that are merged but not released yet are in `changelog.d/` (one file per pull request, see its
+README); the release moves them here.
+
 ## [Unreleased]
+
+## [1.18.0] – 2026-12-12
+
+### Added
+- **Send report of one run** (platform#309): `GET /api/billingRuns/{id}/mailReport` returns the same report object as
+  an entry of `mailReports` for that run (tenant checked through the run, like the other per-run endpoints); 404 when
+  the run does not exist or no document of the run has an outcome (e.g. mailed before 1.17.0). The list endpoint is unchanged. Caller: the
+  send-report button on the billing run page in eegfaktura-web.
+
+## [1.17.0] – 2026-12-12
+
+### Added
+- **Send report, stage 1** (platform#252): every mail run now stores the outcome per document
+  (`billing_document.mail_outcome` = `HANDED_OVER`, `INVALID_ADDRESS`, `NO_MAIL_DOMAIN` or `FAILED`, with
+  `mail_outcome_at` and a short German `mail_outcome_detail`; a new send overwrites) and the state of the domain check
+  per run (`billing_run.mail_domain_check` = `CHECKED`, `UNAVAILABLE`, `OFF`), Flyway `V1_23`. New endpoint
+  `GET /api/billingRuns/tenant/{tenantId}/mailReports` (tenant checked like `settlementState`): the last 20 runs of
+  the community that have at least one outcome, newest first, with counts and the `problems` (documents not handed
+  over, and handed over with address parts left out). Runs mailed before this release have no outcome and are not
+  listed. **Contract change for eegfaktura-web** (new endpoint, new fields below). Delivery status of the receiving
+  mail server (stage 2) is not part of this.
+- **Domain check before sending** (platform#252): before a mail run billing asks the DNS per distinct domain, once per
+  run, whether it takes mail (MX, else A/AAAA; NXDOMAIN, neither, or a Null-MX = no). Only a sure "no" keeps an address
+  back (outcome `NO_MAIL_DOMAIN`, or the address is left out of a list); a timeout or DNS error never stops a mail.
+  A self-test per run (MX of the domain of `MAIL_NO_REPLY_TO`) switches the check off for that run (`UNAVAILABLE`)
+  where the DNS cannot answer external names. JDK only (JNDI DNS provider, in the runtime image), no new dependency.
+  **New environment variable `BILLING_MAIL_DOMAIN_CHECK`** (default `true`; `false` = `OFF`, for networks that do not
+  allow outgoing DNS queries), see the README.
+- **Billing settings `ccToEeg` and `printIssuerPhone`** (platform#252, platform#305; `billing_config.cc_to_eeg` default
+  false, `print_issuer_phone` default true, Flyway `V1_23`), in the `BillingConfig` GET/PUT. **Contract change for
+  eegfaktura-web:** a PUT without one of the two fields keeps the stored value (an older web does not send them).
+
+### Changed
+- **Copy of the billing mails to the EEG only with `ccToEeg`** (platform#252). Until now every mail went to the member
+  with the EEG's address (`issuer_mail` of the document) in Cc. Now the Cc is set only when the setting is on; it is
+  read once per mail run at send time. **Behaviour change for all existing EEGs:** the setting starts off, so the copy
+  stops with this release (announce it). The address stored on the document, and so on the PDF, is unchanged.
+- **EEG phone number only with `printIssuerPhone`** (platform#305). When the setting is off, new documents are created
+  without phone number (PDF and the contact block of the mail). Existing documents are unchanged; the default is on.
+- A member whose addresses are all invalid, or all on a domain without mail, is no longer passed to the mail server
+  (before: an error on the first, a bounce on the second). In the text protocol a member whose only address is on a dead
+  domain is now an `FEHLER` line (before: `OK`, the mail bounced later), and a run in which every member is on a dead
+  domain now ends `FAILED` (before: `SENT`), so it can be sent again. A dropped part of an address list adds
+  `(nicht zugestellt, Domain nimmt keine Mails an: …)` to the protocol line. **Test and staging environments:** set
+  `BILLING_MAIL_DOMAIN_CHECK=false` when the members use `example.com`/`.org`, `.local`, `.test` or `.invalid`
+  (Null-MX/NXDOMAIN: those mails would not reach e.g. Mailpit). The self-test uses the domain of the no-reply sender
+  (`MAIL_NO_REPLY_TO`): an internal sender domain without MX makes every run `UNAVAILABLE` (no check).
+- **CI: the security scan restores the sbt cache** (shared `security-scan.yml`, synced from eegfaktura-testbench). Its
+  "Build dependencies" job started sbt without a cache and fetched sbt and the build's plugins from Maven Central on every
+  run (HTTP 429 in eda-xp on 2026-12-06); it now restores the repository's sbt cache, read only. The m2 cache key also
+  follows `project/build.properties` and `project/*.scala` (W-261028-mm7). Without `build.sbt` nothing changes.
+- **CI: the security scan also runs for a commit that changes only the CHANGELOG** (shared `security-scan.yml`).
+  Such a commit skipped the whole scan, the secret scan included, and the next push's range starts after it; release
+  commits still build no image (`rolling-release.yml`). The scan results kept for the CI report now carry the line numbers
+  of misconfigurations (W-261207-mm2) and no scan metadata; the secrets summary names the range step's outcome.
+- **CI: only the full test suite saves the Maven cache.** The unit and the full job shared setup-java's Maven cache,
+  and the job that finished first saved it; when that was the unit job the plugins only `mvn verify` needs were
+  missing (15 MB) and every full run fetched them again from Maven Central. The unit job now only restores the cache.
+- **Send report: follow-ups of stage 1** (platform#306; response of `GET /api/billingRuns/tenant/{tenantId}/mailReports`
+  unchanged, no contract change):
+  - the report is read with a grouped count per run and outcome plus a query for the problem rows only, no longer by
+    loading every document of the last 20 runs;
+  - **DNS time budget per mail run** (`BILLING_MAIL_DOMAIN_CHECK_BUDGET_SECONDS`, default 30): once the summed lookup
+    time of a run has reached it, the remaining domains are not asked (they count as accepting mail), answers already
+    received stay valid, and the run is stored as `UNAVAILABLE` ("Domain-Prüfung nicht möglich" in the web). 0 = no
+    lookups; a run can exceed the budget by at most one lookup;
+  - the mail run no longer steers its flow with an exception for "not sent" (outcomes, protocol text and stored values
+    unchanged);
+  - a send failure with the SMTP error nested in another exception logs that SMTP error (type and message, address
+    masked as before) instead of the outer exception;
+  - an invalid address part that is in the member's and in the EEG's address is named once in the detail and in the
+    run protocol.
+
+## [1.16.0] – 2026-12-06
+
+### Changed
+- **Full-code review December 2026** (CQ 261205-mm3-2, -4, -6, -7, -8, -9, -11 to -19, -21; tracking billing 261205-mm3): unused code removed (service and repository methods, an unused mail overload and image branch, REST code in comments, unused imports, unused report parameters and fields, dead configuration keys and HELP.md); the XLSX export built from column lists; the item builders share their line-break, VAT and item helpers; the clearing-period parsing sits in one place (`ClearingPeriodIdentifierTool.parse`); the compiled default report is built once; the mail template collaborators are Spring beans; `JwtTokenService` builds the verifier once (again when the key file changes) and reads the claims from the verified token, so `org.json` leaves the application (test scope only); `BillingService.doBilling` moves into the test support; the integration tests share one Postgres container (`postgres:15.19-alpine`, pinned by digest) and one Spring context; three disabled tests of closed known errors run again. The accept/reject decisions of the token check are unchanged (pinned by new tests). Documents, exports (PDF pixel hash and XLSX parts compared before and after), mails, REST answers and the database schema are unchanged.
+- **Code-quality review December 2026** (CQ 261205-mm1-1, -3 to -13; tracking billing 261205-mm1): one classifier for
+  the kind of a document item (`BillingService.itemKind`) used by the PDF, the export and the participant amounts, with
+  a test that pins the outputs of every item variant with and without item type; one query for the final runs that
+  count (overlap check and settlement state); the recovery at start lets the update decide which RUNNING run it sets
+  to FAILED; small clean-ups in code, tests and the provenance notes of the copied files. **Log:** the WARN line of a
+  refused final run of a P2P/EVA community now carries `event.action=billing_run.refused` (was `billing.run.refused`,
+  since 1.10.0), the same spelling as `billing_run.recovered`; a log filter or dashboard on the old value needs the new
+  one. The recovery no longer writes the summary line „x of y billing runs … set to FAILED“ when a run changed between
+  the read and the update; such a run is neither set nor named. Documents, exports, mails, REST answers and the
+  database schema are unchanged (apart from the next entry).
+- **`mailTemplateFallback` of a run comes from a column instead of a text search** (CQ 261205-mm1-2, platform#280):
+  new column `billing_run.mail_template_fallback` (boolean, not null, default false, Flyway `V1_22`), written at the
+  end of every mail run (true when the default text was sent because the EEG's own text could not be used, false
+  otherwise). The migration sets it to true for existing runs whose stored send protocol holds the note „HINWEIS: Die
+  angepasste E-Mail-Vorlage konnte nicht verwendet werden …“, so they keep their flag. The JSON field
+  `mailTemplateFallback` of `BillingRunDTO` keeps its name and meaning (true only for a sent run, `SENT`); the note
+  stays in the protocol. **Rollback:** an older image ignores the column (its inserts get the default) and never
+  writes it, so a run re-sent on the older image keeps the value of its last send under this version. After rolling
+  forward such a run can lose the hint (the older image fell back, the column says false) or show a stale one (a
+  FAILED run that had fallen back was re-sent successfully with the EEG's own text, the column still says true). The
+  column can stay.
+
+### Fixed
+
+- **A participant fee whose name starts with „Zählpunktgebühr“ is no longer counted as a metering point fee** (tracking billing 261205-mm2): the stored item type now decides the kind of a document item before the text; only items without item type (written before V1_18) keep the text rule. Visible only in the participant amounts (REST/overview), only for participant fees with such a name; PDF and export unchanged. The participant amounts are recalculated from the stored items on every read, so past runs show such a fee as a participant fee too.
+- **The XLSX golden test passes on Linux again** (tracking billing 261206-mm1, pre-existing since the December review): it compared the line separator POI writes into `docProps/app.xml`, which differs between Windows and Linux; master CI was red. Test only, the export is unchanged.
+
+### Security
+
+- **Token check** (tracking billing 261205-mm4): security relevant — details not published.
+
+## [1.15.1] – 2026-12-03
+
+### Security
+- **Spring Boot 4.0.10 / jackson-databind 2.21.8 and 3.1.8** (from Boot 4.0.9 / jackson-databind 2.21.7 and 3.1.7):
+  fixes CVE-2026-110879 in `com.fasterxml.jackson.core:jackson-databind` and `tools.jackson.core:jackson-databind`.
+  billing's own code activates no polymorphic typing; the upgrade removes the finding. The Boot patch release also
+  brings the patch releases of its other managed libraries, among them Spring Framework 7.0.10 → 7.0.11, Spring
+  Security 7.0.8 → 7.0.9, Spring Data 2025.1.8 → 2025.1.9, Hibernate Validator 9.0.2 → 9.0.3, Micrometer
+  1.16.8 → 1.16.9 and AspectJ weaver 1.9.25.1 → 1.9.27.
+
+## [1.15.0] – 2026-12-02
+
+### Changed
+- **The logo on the document is right-aligned** (vfeeg-development/eegfaktura-platform#261). The logo box on the
+  first and on the following pages ends at the right text edge (where number, date and billing period end) instead of
+  2 pt before it, and the logo sits at its right edge instead of its left. **Changes the print image for every
+  community**: narrow logos move to the right; logos that fill the box stay practically where they were. The left
+  side (recipient in the window of the envelope) and the mails are unchanged. Applies to the documents created by
+  this version; existing PDFs are never rendered again (the PDF is made only in the billing run).
+- **The label of the issuer's register number follows the legal form of the community**
+  (vfeeg-development/eegfaktura-platform#263). Instead of the fixed „Firmennummer:“ the document prints „ZVR-Zahl:“
+  for a Verein, „Firmenbuchnummer:“ for a Genossenschaft or Gesellschaft and „Registernummer:“ for the legal form
+  „keine“ (backend 1.24.0); an empty field still prints no line. **Changes the print image for every community**
+  (most of them are Vereine). **Only new documents:** the legal form is stored at the document when it is created
+  (new column `billing_document.issuer_legal_form`, Flyway `V1_21`, additive, no backfill), and the label applies to
+  the documents created by this version; documents created before, also drafts created before the rollout, keep
+  „Firmennummer:“. The number is printed as the community stored it (no removal of a typed „ZVR“ or „FN“; the hint
+  in eegfaktura-web asks for the number only). The master data in the backend are not changed. **Deploy
+  eegfaktura-web#320 no later than billing** (an older web could not save the legal form). **Rollback:** billing
+  first, then the backend migration down (eegfaktura-backend README, *Rollback to an older image*).
+
+### Contract
+- **Reads the new last column `eeg_legal` of `base.billing_masterdata`** (eegfaktura-backend migration
+  `20261130090000_billing_masterdata_eeg_legal`, eegfaktura-backend#180). **Deploy backend before billing:** without
+  the column every query of the master data fails. Test copy of the migration in
+  `src/test/resources/legacy-base/10_…` (81 view columns).
+- **New field `issuerLegalForm` (string, `null` for documents created before) in `BillingDocumentDTO`**, the answer
+  of `GET /api/billingDocuments/{id}` and of the document lists. Additive, read by no caller yet;
+  `responses/BillingDocumentDTO.json` updated.
+
+### Fixed
+- **Billing export: „Pos. Zählpunkttyp“ is filled on the metering point fee rows** (sheet „Details“) for billing
+  runs from this version on: „Verbraucher“ or „Erzeuger“, the type of the fee's meter. The column was empty on these
+  rows, which broke filters and pivot tables (hint from the pilot group). The fee item now stores the meter's type;
+  the kWh outputs (PDF amount column and block subtotal, export unit „kWh“) recognise energy items by their item
+  type instead of „has a type“, so the PDF, the participant amounts and the SEPA files stay unchanged, and the fee
+  row keeps an empty unit. Documents billed before keep the empty cell (no data migration); items without an item
+  type (before V1_18) render and export as before. `GET /api/billingDocumentItems/{id}` now also returns
+  `meteringPointType` for a fee item of a new run (no known caller reads it). In pivot tables or filters by
+  „Pos. Zählpunkttyp“, the fees of new runs now count under „Verbraucher“/„Erzeuger“ instead of „(leer)“; the fees
+  of producer meters sit on the invoice. Rollback: if billing goes back to 1.14.0, the export of runs billed with this
+  version shows „kWh“ as the unit on the fee rows (cosmetic; PDFs and amounts are unaffected).
+
+## [1.14.0] – 2026-11-28
+
+### Added
+- **Billing run: `mailTemplateFallback`** (platform#280). `true` when the mails of the run went out (mail status
+  SENT) with the default text because the community's own text of the mail „Rechnung / Gutschrift“ could not be used;
+  `false` for a failed or running send. Derived from the run's mail protocol (the note `TEMPLATE_FALLBACK_NOTE` that
+  billing writes there since 1.1.0, 22.10.2026), so it also holds for runs sent since then; no schema change. eegfaktura-web shows a hint for it below the send button.
+
+### Contract
+- **New field `mailTemplateFallback` (boolean, always written) in `BillingRunDTO`**, the answer of
+  `GET /api/billingRuns/{id}` and of the run list. Additive: callers that ignore unknown fields (eegfaktura-web,
+  eegfaktura-v3) are not affected. Read by eegfaktura-web (platform#280); `responses/BillingRunDTO.json` updated.
+
+## [1.13.1] – 2026-11-28
+
+### Fixed
+- **The equipment number (Anlage-Nr.) is back on the documents** created from this version on (invoice, credit
+  note, info document; vfeeg-development/eegfaktura-platform#265). Since 1.1.0 the block header of a metering point
+  showed only `Zählpunkt <nr> - <name>`, and the "Anlage-Nr." line of the position rows was filtered out with the
+  repeated name and metering point. The header now reads `Zählpunkt <nr> - <name> (Anlage-Nr. <nr>)`; with a tariff
+  discount `(Anlage-Nr. <nr>, Rabatt <x> %)` in one parenthesis; without a name `Zählpunkt <nr> (Anlage-Nr. <nr>)`.
+  Names and numbers are trimmed; blank ones are left out (a blank name no longer leaves a dangling ` - `).
+  **Changes the print image** of every document with an equipment number (decided by the project team on
+  23.11.2026). Documents already created are not regenerated; the Excel export is
+  unchanged.
+
+## [1.13.0] – 2026-11-16
+
+### Added
+- **Joining fee: the invoice shows the text of the tariff** (platform#260). The item of the joining fee takes its
+  text from the member's membership fee tariff (`base.billing_masterdata.tariff_joining_fee_text`, tariff state at
+  billing time like the amount) instead of the fixed „Beitrittsgebühr“; an empty text keeps „Beitrittsgebühr“.
+  Tariffs get „Beitrittsgebühr“ by default, so documents change only where a community changed the text. Whether a
+  member was charged still follows the item type `JOINING_FEE`, not the text: a changed text never charges the fee a
+  second time. Final documents already created keep their text. The participant amounts count the joining fee only
+  as joining fee, also when its text starts with „Zählpunktgebühr“ (the metering point fee sum went by text alone).
+  The PDF sorts the member's items without a metering point by text, as before: a changed text can move the joining
+  fee below the membership fee.
+
+### Contract
+- **Reads the new last column `tariff_joining_fee_text` of `base.billing_masterdata`** (eegfaktura-backend migration
+  `20261116090000_joining_fee_text`). **Deploy backend before billing:** without the column every query of the master
+  data fails. Test copy of the migration in `src/test/resources/legacy-base/09_…` (80 view columns).
+
+### Changed
+- Dependabot (Docker base images): no more major updates (legacy system, replaced by v3 in the medium term; majors
+  only for security reasons, decision 23.10.2026), patch and minor updates come in one weekly grouped PR, new versions
+  only after a 7-day cooldown. `eclipse-temurin` stays on 21 (LTS); the floating `maven:3-eclipse-temurin-21` build
+  image is excluded. Security updates for the language ecosystems are unaffected.
+
+## [1.12.0] – 2026-11-11
+
+### Changed
+- **Peer-to-peer and self-supply: preview yes, final run no** (platform#255, decision 11.11.2026): a billing run for a
+  community of type P2P or EVA (`base.billing_masterdata.eeg_area`) is accepted as a **preview** and bills like any
+  community („Vorlage-Rechnungen“). A **final** run is still refused before a run row is created, now with
+  „Für Peer-to-Peer und Eigenversorgung erstellt eegfaktura nur eine Vorschau, keine endgültige Abrechnung.“ Before
+  (since platform#229) preview and final were both refused. A preview run from before a switch to P2P/EVA can be
+  repeated but not finalised.
+
+### Fixed
+- **Only a final run is mailed** (platform#255, pre-existing error): `GET /api/billingRuns/{id}/billingDocuments/sendmail`
+  checked the mail status only, so a direct call could mail the documents of a preview (status NEW) to all members.
+  Now it refuses every run that is not DONE before it claims the mail run, with „… nicht moeglich. Nur eine
+  endgueltige Abrechnung wird versendet, Status = NEW“. web offers sending for DONE runs only, so nothing changes in
+  the UI; it matters most for P2P/EVA, which have preview runs only.
 
 ## [1.11.0] – 2026-11-10
 

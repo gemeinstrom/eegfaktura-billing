@@ -1,16 +1,11 @@
 package org.vfeeg.eegfaktura.billing;
 
+import org.vfeeg.eegfaktura.billing.support.SyncBilling;
 import jakarta.transaction.Transactional;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.test.context.DynamicPropertyRegistry;
-import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.jdbc.Sql;
 import org.springframework.test.context.jdbc.SqlConfig;
-import org.testcontainers.postgresql.PostgreSQLContainer;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
 import org.vfeeg.eegfaktura.billing.domain.BillingDocumentItem;
 import org.vfeeg.eegfaktura.billing.model.Allocation;
 import org.vfeeg.eegfaktura.billing.model.AllocationBucket;
@@ -18,6 +13,7 @@ import org.vfeeg.eegfaktura.billing.model.AllocationTimeWindow;
 import org.vfeeg.eegfaktura.billing.model.DoBillingParams;
 import org.vfeeg.eegfaktura.billing.model.DoBillingResults;
 import org.vfeeg.eegfaktura.billing.repos.BillingDocumentItemRepository;
+import org.vfeeg.eegfaktura.billing.support.PostgresIntegrationTest;
 import org.vfeeg.eegfaktura.billing.service.BillingService;
 
 import java.math.BigDecimal;
@@ -34,30 +30,15 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
  * Zaehlpunkt aus den Fenster-Teilsummen, fail-loud Kontrakt-Guards,
  * Einfach-Tarif-Regression im gemischten Lauf.
  */
-@SpringBootTest
-@Testcontainers
 @Transactional
 @SqlConfig(encoding = "UTF-8")
-class ZvtBillingTests {
+class ZvtBillingTests extends PostgresIntegrationTest {
 
     static final String TENANT = "TE100100";
     static final String ZVT_PARTICIPANT = "11111111-2222-3333-4444-555555555555";
     static final String ZVT_ZP = "C0000000000000000000005555";
     static final String SIMPLE_PARTICIPANT = "8126ab63-3f5d-42a4-b6f5-8df17aa68158";
     static final String SIMPLE_ZP = "C0000000000000000000001234";
-
-    @Container
-    public static PostgreSQLContainer postgreSQLContainer = new PostgreSQLContainer("postgres:15-alpine")
-            .withUsername("sa")
-            .withPassword("sa")
-            .withReuse(true);
-
-    @DynamicPropertySource
-    static void postgresqlProperties(DynamicPropertyRegistry registry) {
-        registry.add("spring.datasource.url", postgreSQLContainer::getJdbcUrl);
-        registry.add("spring.datasource.password", postgreSQLContainer::getPassword);
-        registry.add("spring.datasource.username", postgreSQLContainer::getUsername);
-    }
 
     @Autowired
     BillingService billingService;
@@ -103,9 +84,9 @@ class ZvtBillingTests {
     }
 
     @Test
-    @Sql("/billing_master_data.sql")
+    @Sql({"/base_masterdata_ddl.sql", "/billing_master_data.sql"})
     void zvtRunCreatesOnePositionPerBucket() {
-        DoBillingResults results = billingService.doBilling(params("Abr_YQ-2024-1",
+        DoBillingResults results = SyncBilling.doBilling(billingService, params("Abr_YQ-2024-1",
                 zvtAllocation(new BigDecimal("100"), new BigDecimal("50"), new BigDecimal("30"))));
 
         List<BillingDocumentItem> items = billingDocumentItemRepository
@@ -139,9 +120,9 @@ class ZvtBillingTests {
     }
 
     @Test
-    @Sql("/billing_master_data.sql")
+    @Sql({"/base_masterdata_ddl.sql", "/billing_master_data.sql"})
     void zvtLeereBucketsEntfallen() {
-        DoBillingResults results = billingService.doBilling(params("Abr_YQ-2024-2",
+        DoBillingResults results = SyncBilling.doBilling(billingService, params("Abr_YQ-2024-2",
                 zvtAllocation(new BigDecimal("100"), new BigDecimal("0"), new BigDecimal("30"))));
 
         List<BillingDocumentItem> items = billingDocumentItemRepository
@@ -154,30 +135,30 @@ class ZvtBillingTests {
     }
 
     @Test
-    @Sql("/billing_master_data.sql")
+    @Sql({"/base_masterdata_ddl.sql", "/billing_master_data.sql"})
     void zvtOhneBucketsBrichtAb() {
         Allocation allocation = zvtAllocation(new BigDecimal("100"), new BigDecimal("50"), new BigDecimal("30"));
         allocation.setBuckets(null);
         BillingService.ZvtContractViolationException ex =
                 assertThrows(BillingService.ZvtContractViolationException.class,
-                        () -> billingService.doBilling(params("Abr_YQ-2024-3", allocation)));
+                        () -> SyncBilling.doBilling(billingService, params("Abr_YQ-2024-3", allocation)));
         assertThat(ex.getMessage(), containsString("keine Fenster-Teilsummen"));
     }
 
     @Test
-    @Sql("/billing_master_data.sql")
+    @Sql({"/base_masterdata_ddl.sql", "/billing_master_data.sql"})
     void zvtMitAbweichendemFensterBrichtAb() {
         Allocation allocation = zvtAllocation(new BigDecimal("100"), new BigDecimal("50"), new BigDecimal("30"));
         allocation.setTimeWindows(new AllocationTimeWindow[]{
                 window("T1", "06:00", "09:00"), window("T2", "20:00", "06:00")});
         BillingService.ZvtContractViolationException ex =
                 assertThrows(BillingService.ZvtContractViolationException.class,
-                        () -> billingService.doBilling(params("Abr_YQ-2024-4", allocation)));
+                        () -> SyncBilling.doBilling(billingService, params("Abr_YQ-2024-4", allocation)));
         assertThat(ex.getMessage(), containsString("weicht von den aktuellen Tarif-Stammdaten ab"));
     }
 
     @Test
-    @Sql("/billing_master_data.sql")
+    @Sql({"/base_masterdata_ddl.sql", "/billing_master_data.sql"})
     void bucketsBeiEinfachTarifBrechenAb() {
         Allocation allocation = new Allocation();
         allocation.setParticipantId(SIMPLE_PARTICIPANT);
@@ -186,19 +167,19 @@ class ZvtBillingTests {
         allocation.setBuckets(new AllocationBucket[]{bucket("BASE", new BigDecimal("100"))});
         BillingService.ZvtContractViolationException ex =
                 assertThrows(BillingService.ZvtContractViolationException.class,
-                        () -> billingService.doBilling(params("Abr_YQ-2024-5", allocation)));
+                        () -> SyncBilling.doBilling(billingService, params("Abr_YQ-2024-5", allocation)));
         assertThat(ex.getMessage(), containsString("nicht zeitbasiert"));
     }
 
     @Test
-    @Sql("/billing_master_data.sql")
+    @Sql({"/base_masterdata_ddl.sql", "/billing_master_data.sql"})
     void gemischterLaufRechnetEinfachTarifWieBisher() {
         Allocation simple = new Allocation();
         simple.setParticipantId(SIMPLE_PARTICIPANT);
         simple.setMeteringPoint(SIMPLE_ZP);
         simple.setAllocationKWh(new BigDecimal("100"));
 
-        DoBillingResults results = billingService.doBilling(params("Abr_YQ-2024-6",
+        DoBillingResults results = SyncBilling.doBilling(billingService, params("Abr_YQ-2024-6",
                 simple, zvtAllocation(new BigDecimal("10"), new BigDecimal("5"), new BigDecimal("3"))));
 
         List<BillingDocumentItem> simpleItems = billingDocumentItemRepository

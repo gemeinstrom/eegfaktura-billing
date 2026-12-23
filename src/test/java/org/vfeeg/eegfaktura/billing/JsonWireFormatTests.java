@@ -8,6 +8,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.vfeeg.eegfaktura.billing.config.JacksonConfig;
 import org.vfeeg.eegfaktura.billing.domain.BillingDocumentType;
 import org.vfeeg.eegfaktura.billing.domain.BillingRunStatus;
+import org.vfeeg.eegfaktura.billing.model.BillingConfigDTO;
 import org.vfeeg.eegfaktura.billing.model.BillingDocumentDTO;
 import org.vfeeg.eegfaktura.billing.model.BillingRunDTO;
 import org.vfeeg.eegfaktura.billing.model.DoBillingParams;
@@ -48,8 +49,28 @@ class JsonWireFormatTests {
                         + "\"clearingPeriodIdentifier\":\"Abr_YQ-2026-3\",\"tenantId\":\"RC100100\",\"runStatus\":\"DONE\","
                         + "\"runStatusDateTime\":\"2026-10-23T04:29:57.815309\",\"errorSummary\":null,\"mailStatus\":null,"
                         + "\"sendMailProtocol\":null,\"mailStatusDateTime\":null,\"sepaStatus\":null,"
-                        + "\"sepaStatusDateTime\":null,\"numberOfInvoices\":5,\"numberOfCreditNotes\":null}",
+                        + "\"sepaStatusDateTime\":null,\"numberOfInvoices\":5,\"numberOfCreditNotes\":null,"
+                        + "\"mailTemplateFallback\":false}",
                 jsonMapper.writeValueAsString(run));
+    }
+
+    /** platform#252 / #305: the two settings are plain {@code ccToEeg} / {@code printIssuerPhone}; absent = null. */
+    @Test
+    void billingConfigDtoMailSettings() {
+        BillingConfigDTO config = new BillingConfigDTO();
+        config.setCcToEeg(true);
+        config.setPrintIssuerPhone(false);
+        String json = jsonMapper.writeValueAsString(config);
+        assertTrue(json.contains("\"ccToEeg\":true"), json);
+        assertTrue(json.contains("\"printIssuerPhone\":false"), json);
+
+        BillingConfigDTO olderWeb = jsonMapper.readValue("{\"tenantId\":\"RC100100\"}", BillingConfigDTO.class);
+        assertNull(olderWeb.getCcToEeg());
+        assertNull(olderWeb.getPrintIssuerPhone());
+        BillingConfigDTO newWeb = jsonMapper.readValue(
+                "{\"tenantId\":\"RC100100\",\"ccToEeg\":true,\"printIssuerPhone\":false}", BillingConfigDTO.class);
+        assertEquals(Boolean.TRUE, newWeb.getCcToEeg());
+        assertEquals(Boolean.FALSE, newWeb.getPrintIssuerPhone());
     }
 
     @Test
