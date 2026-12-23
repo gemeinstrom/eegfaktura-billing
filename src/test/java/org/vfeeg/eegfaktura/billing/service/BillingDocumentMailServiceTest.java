@@ -4,12 +4,14 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.vfeeg.eegfaktura.billing.domain.BillingConfig;
 import org.vfeeg.eegfaktura.billing.domain.BillingDocument;
 import org.vfeeg.eegfaktura.billing.domain.BillingDocumentFile;
 import org.vfeeg.eegfaktura.billing.domain.BillingDocumentType;
 import org.vfeeg.eegfaktura.billing.domain.BillingMailTemplate;
 import org.vfeeg.eegfaktura.billing.domain.BillingMailTemplateFile;
 import org.vfeeg.eegfaktura.billing.domain.BillingRun;
+import org.vfeeg.eegfaktura.billing.domain.BillingRunStatus;
 import org.vfeeg.eegfaktura.billing.domain.FileData;
 import org.vfeeg.eegfaktura.billing.repos.BillingConfigRepository;
 import org.vfeeg.eegfaktura.billing.repos.BillingDocumentFileRepository;
@@ -52,6 +54,7 @@ class BillingDocumentMailServiceTest {
     private final FileDataRepository fileDataRepository = mock(FileDataRepository.class);
     private final BillingRunRepository runRepository = mock(BillingRunRepository.class);
     private final BillingDocumentRepository documentRepository = mock(BillingDocumentRepository.class);
+    private final BillingConfigRepository configRepository = mock(BillingConfigRepository.class);
     private final BillingMailTemplateRepository templateRepository = mock(BillingMailTemplateRepository.class);
     private final BillingMailTemplateFileRepository templateFileRepository = mock(BillingMailTemplateFileRepository.class);
 
@@ -65,15 +68,18 @@ class BillingDocumentMailServiceTest {
         MailHtmlPolicy realPolicy = new MailHtmlPolicy();
         MailTemplateCatalog catalog = new MailTemplateCatalog(realPolicy);
         policy = spy(realPolicy);
-        MailTemplateService mailTemplateService = new MailTemplateService(catalog, policy,
+        MailTemplateService mailTemplateService = MailTemplateServices.create(catalog, policy,
                 new MailTemplateRenderer(policy), templateRepository, templateFileRepository, fileDataRepository,
                 mock(BillingMasterdataRepository.class), mock(BillingConfigRepository.class), emailService,
                 new AppProperties(), mock(jakarta.persistence.EntityManager.class));
         service = new BillingDocumentMailService(emailService, documentFileRepository, fileDataRepository,
-                new AppProperties(), runRepository, documentRepository, mailTemplateService);
+                new AppProperties(), runRepository, documentRepository, mailTemplateService, configRepository,
+                StubDomains.checker(domain -> MailDomainResolver.Answer.MX));
+        when(configRepository.findFirstByTenantIdIgnoreCase(TENANT))
+                .thenReturn(Optional.of(BillingConfig.builder().ccToEeg(true).build()));
 
         run = BillingRun.builder().id(UUID.randomUUID()).tenantId(TENANT)
-                .clearingPeriodIdentifier("Abr_YQ-2026-3").build();
+                .clearingPeriodIdentifier("Abr_YQ-2026-3").runStatus(BillingRunStatus.DONE).build();
         when(runRepository.findById(run.getId())).thenReturn(Optional.of(run));
         when(runRepository.claimMailRun(run.getId(), "IN PROGRESS")).thenReturn(1);
 
@@ -262,6 +268,25 @@ class BillingDocumentMailServiceTest {
         verify(emailService, times(2)).sendEmail(anyString(), anyString(), any(), anyString(), anyString(),
                 any(List.class), any(Map.class));
         verify(policy, times(1)).sanitize(any(), any(java.util.Set.class));
+    }
+
+    @Test
+    @DisplayName("The run records whether its last send used the default text (CQ 261205-mm1-2)")
+    void theRunRecordsTheFallbackOfItsLastSend() throws Exception {
+        stored("Betreff {member.gone}", "<p>Hallo <span data-ph=\"member.gone\">x</span></p>");
+
+        service.sendAllBillingDocuments(run.getId());
+
+        assertTrue(run.isMailTemplateFallback());
+        verify(runRepository).save(run);
+
+        // a further send of the run (FAILED allows it) with a usable text clears the flag
+        run.setMailStatus("FAILED");
+        stored("Hallo", "<p>Hallo <span data-ph=\"recipient.name\">x</span></p>");
+
+        service.sendAllBillingDocuments(run.getId());
+
+        assertFalse(run.isMailTemplateFallback());
     }
 
     @Test

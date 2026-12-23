@@ -2,7 +2,6 @@ package org.vfeeg.eegfaktura.billing.service;
 
 import jakarta.transaction.Transactional;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 import org.vfeeg.eegfaktura.billing.domain.BillingConfig;
@@ -14,7 +13,6 @@ import org.vfeeg.eegfaktura.billing.repos.FileDataRepository;
 import org.vfeeg.eegfaktura.billing.util.FileTypeDetector;
 import org.vfeeg.eegfaktura.billing.util.NotFoundException;
 
-import java.util.List;
 import java.util.UUID;
 
 @Service
@@ -112,13 +110,6 @@ public class BillingConfigService {
         billingConfigRepository.save(billingConfig);
     }
 
-    public List<BillingConfigDTO> findAll() {
-        final List<BillingConfig> billingConfigs = billingConfigRepository.findAll(Sort.by("id"));
-        return billingConfigs.stream()
-                .map(billingConfig -> mapToDTO(billingConfig, new BillingConfigDTO()))
-                .toList();
-    }
-
     public BillingConfigDTO get(final UUID id) {
         return billingConfigRepository.findById(id)
                 .map(billingConfig -> mapToDTO(billingConfig, new BillingConfigDTO()))
@@ -157,6 +148,8 @@ public class BillingConfigService {
         billingConfigDTO.setHeaderImageFileDataId(billingConfig.getHeaderImageFileDataId());
         billingConfigDTO.setFooterImageFileDataId(billingConfig.getFooterImageFileDataId());
         billingConfigDTO.setCreateCreditNotesForAllProducers(billingConfig.isCreateCreditNotesForAllProducers());
+        billingConfigDTO.setCcToEeg(billingConfig.isCcToEeg());
+        billingConfigDTO.setPrintIssuerPhone(billingConfig.isPrintIssuerPhone());
         billingConfigDTO.setBeforeItemsTextInvoice(billingConfig.getBeforeItemsTextInvoice());
         billingConfigDTO.setBeforeItemsTextCreditNote(billingConfig.getBeforeItemsTextCreditNote());
         billingConfigDTO.setBeforeItemsTextInfo(billingConfig.getBeforeItemsTextInfo());
@@ -182,6 +175,13 @@ public class BillingConfigService {
         // Konfiguration per PUT auf den eigenen Mandanten umhaengen) sowie die FileData-IDs
         // fuer Logo, Fusszeile und Vorlage (sonst waere jede bekannte Datei-ID lesbar).
         billingConfig.setCreateCreditNotesForAllProducers(billingConfigDTO.isCreateCreditNotesForAllProducers());
+        // null = not sent (older web): keep the stored value, on create the entity defaults (false / true) apply
+        if (billingConfigDTO.getCcToEeg() != null) {
+            billingConfig.setCcToEeg(billingConfigDTO.getCcToEeg());
+        }
+        if (billingConfigDTO.getPrintIssuerPhone() != null) {
+            billingConfig.setPrintIssuerPhone(billingConfigDTO.getPrintIssuerPhone());
+        }
 
         billingConfig.setBeforeItemsTextInvoice(billingConfigDTO.getBeforeItemsTextInvoice());
         billingConfig.setBeforeItemsTextCreditNote(billingConfigDTO.getBeforeItemsTextCreditNote());

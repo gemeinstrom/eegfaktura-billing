@@ -15,7 +15,7 @@ name: PR Checks
 on:
   pull_request:
     # a commit that only changes the CHANGELOG (release PR) runs no checks (platform#239); schedules still run
-    paths-ignore: ['CHANGELOG.md']
+    paths-ignore: ['CHANGELOG.md', 'changelog.d/**']
   workflow_dispatch:
 
 permissions:
@@ -42,6 +42,9 @@ jobs:
           distribution: temurin
           java-version: '21.0.11+10.0.LTS'
           cache: maven
+          # Restore only: the full suite (test.yml, mvn verify) saves the cache, so it holds the plugins that only
+          # verify needs. When this job finished first and saved, they were missing and fetched on every full run.
+          cache-read-only: true
 
       - name: Find the container test classes
         id: split

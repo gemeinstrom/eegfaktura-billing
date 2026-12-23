@@ -1,5 +1,6 @@
 package org.vfeeg.eegfaktura.billing.scenario;
 
+import org.vfeeg.eegfaktura.billing.support.SyncBilling;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -8,7 +9,6 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.vfeeg.eegfaktura.billing.domain.BillingRun;
 import org.vfeeg.eegfaktura.billing.domain.BillingRunStatus;
-import org.vfeeg.eegfaktura.billing.model.Allocation;
 import org.vfeeg.eegfaktura.billing.model.DoBillingParams;
 import org.vfeeg.eegfaktura.billing.model.DoBillingResults;
 import org.vfeeg.eegfaktura.billing.repos.BillingRunRepository;
@@ -16,7 +16,6 @@ import org.vfeeg.eegfaktura.billing.rest.BillingResource;
 import org.vfeeg.eegfaktura.billing.security.Authority;
 import org.vfeeg.eegfaktura.billing.security.TenantContext;
 import org.vfeeg.eegfaktura.billing.service.BillingService;
-import org.vfeeg.eegfaktura.billing.support.AllocationBuilder;
 import org.vfeeg.eegfaktura.billing.support.BillingRunFixture;
 import org.vfeeg.eegfaktura.billing.support.BillingScenarioBase;
 
@@ -57,14 +56,11 @@ class FinalRunOverlapTests extends BillingScenarioBase {
     }
 
     private DoBillingParams params(String period, boolean preview) {
-        DoBillingParams params = world.params(PERIOD_TYPE, period, preview);
-        params.setClearingDocumentDate(REFERENCE_DATE);
-        params.setAllocations(new Allocation[]{AllocationBuilder.of(participant(1), "C1", "100")});
-        return params;
+        return oneAllocationParams(world, period, preview);
     }
 
     private void billFinal(String period) {
-        billingService.doBilling(params(period, false));
+        SyncBilling.doBilling(billingService, params(period, false));
     }
 
     @Test
@@ -143,8 +139,8 @@ class FinalRunOverlapTests extends BillingScenarioBase {
     @Test
     void aPreviewIsNotRefusedAndDoesNotRefuse() {
         billFinal(MARCH);
-        billingService.doBilling(params(FIRST_QUARTER, true));
-        billingService.doBilling(params(SECOND_QUARTER, true));
+        SyncBilling.doBilling(billingService, params(FIRST_QUARTER, true));
+        SyncBilling.doBilling(billingService, params(SECOND_QUARTER, true));
 
         billFinal(SECOND_QUARTER);
 
@@ -196,7 +192,7 @@ class FinalRunOverlapTests extends BillingScenarioBase {
 
     @Test
     void aPreviewWithAnUnknownIdentifierStillRuns() {
-        billingService.doBilling(params("Abr_YM-2024-13", true));
+        SyncBilling.doBilling(billingService, params("Abr_YM-2024-13", true));
 
         assertThat(count("billing_run where tenant_id = ?"), is(1));
     }

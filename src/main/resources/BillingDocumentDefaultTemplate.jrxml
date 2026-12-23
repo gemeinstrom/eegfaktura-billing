@@ -13,20 +13,11 @@
 	<property name="com.jaspersoft.studio.data.defaultdataadapter" value="One Empty Record"/>
 	<property name="net.sf.jasperreports.awt.ignore.missing.font" value="true"/>
 	<dataset name="tblItems" uuid="f6df2d88-b7fb-4b8e-942d-520718b4e1d3">
-		<parameter name="text" class="java.lang.String"/>
-		<parameter name="pricePerUnit" class="java.lang.String"/>
-		<parameter name="netValue" class="java.lang.String"/>
-		<parameter name="discountPercent" class="java.lang.String"/>
-		<parameter name="vatPercent" class="java.lang.String"/>
-		<parameter name="vetVaueInEuro" class="java.lang.String"/>
-		<parameter name="grossValue" class="java.lang.String"/>
-		<parameter name="amount" class="java.lang.String"/>
 		<field name="text" class="java.lang.String"/>
 		<field name="pricePerUnit" class="java.lang.String"/>
 		<field name="netValue" class="java.lang.String"/>
 		<field name="discountPercent" class="java.lang.String"/>
 		<field name="vatPercent" class="java.lang.String"/>
-		<field name="vetVaueInEuro" class="java.lang.String"/>
 		<field name="grossValue" class="java.lang.String"/>
 		<field name="amount" class="java.lang.String"/>
 		<field name="rowType" class="java.lang.String"/>
@@ -41,6 +32,7 @@
 	<parameter name="issuerMail" class="java.lang.String"/>
 	<parameter name="issuerWebsite" class="java.lang.String"/>
 	<parameter name="issuerCompanyRegisterNumber" class="java.lang.String"/>
+	<parameter name="issuerCompanyRegisterNumberLabel" class="java.lang.String"/>
 	<parameter name="issuerBankCreditorId" class="java.lang.String"/>
 	<parameter name="documentType" class="java.lang.String"/>
 	<parameter name="documentDate" class="java.lang.String"/>
@@ -53,7 +45,6 @@
 	<parameter name="recipientBankOwner" class="java.lang.String"/>
 	<parameter name="recipientSepaMandateReference" class="java.lang.String"/>
 	<parameter name="recipientVatId" class="java.lang.String"/>
-	<parameter name="recipientTaxId" class="java.lang.String"/>
 	<parameter name="recipientAddressLine1" class="java.lang.String"/>
 	<parameter name="recipientAddressLine2" class="java.lang.String"/>
 	<parameter name="recipientAddressLine3" class="java.lang.String"/>
@@ -85,7 +76,7 @@
 	+(LEN(T($P{issuerWebsite}))>0 ? " W:" + T($P{issuerWebsite}) : "")]]></expression>
 	</variable>
 	<variable name="issuerCompanyRegisterNumber" resetType="None" class="java.lang.String">
-		<expression><![CDATA[LEN(T($P{issuerCompanyRegisterNumber}))>0? "Firmennummer: "+T($P{issuerCompanyRegisterNumber}) : ""]]></expression>
+		<expression><![CDATA[LEN(T($P{issuerCompanyRegisterNumber}))>0? $P{issuerCompanyRegisterNumberLabel}+": "+T($P{issuerCompanyRegisterNumber}) : ""]]></expression>
 	</variable>
 	<background splitType="Stretch"/>
 	<title height="350" splitType="Immediate">
@@ -153,7 +144,7 @@
 		<element kind="textField" uuid="5c501b78-ae9b-4fb5-9070-2c28911a4096" stretchType="ContainerHeight" x="305" y="225" width="205" height="15" textAdjust="StretchHeight" blankWhenNull="true" printRepeatedValues="false" removeLineWhenBlank="true" bold="true" hTextAlign="Right">
 			<expression><![CDATA[LEN(T($P{documentNumber}))>0 ? "Nummer: "+$P{documentNumber} : "-- E N T W U R F --"]]></expression>
 		</element>
-		<element kind="image" uuid="b896e690-51ec-4ebf-b642-630a3a99f6d5" x="260" y="0" width="248" height="85" onErrorType="Blank" usingCache="true">
+		<element kind="image" uuid="b896e690-51ec-4ebf-b642-630a3a99f6d5" x="260" y="0" width="250" height="85" onErrorType="Blank" usingCache="true" hImageAlign="Right">
 			<expression><![CDATA[$P{logo} != null ? new java.io.ByteArrayInputStream($P{logo}) : null]]></expression>
 		</element>
 		<element kind="textField" uuid="530b7b2c-5120-4f7e-b320-d54a262c79c4" stretchType="ContainerHeight" x="240" y="300" width="270" height="15" blankWhenNull="true" printRepeatedValues="false" removeLineWhenBlank="true" hTextAlign="Right">
@@ -183,7 +174,7 @@
 			<property name="com.jaspersoft.studio.unit.width" value="px"/>
 			<property name="com.jaspersoft.studio.unit.height" value="px"/>
 		</element>
-		<element kind="image" uuid="a5d0d701-7811-437a-a381-1885e2adb0b2" x="260" y="0" width="248" height="85" onErrorType="Blank" usingCache="true">
+		<element kind="image" uuid="a5d0d701-7811-437a-a381-1885e2adb0b2" x="260" y="0" width="250" height="85" onErrorType="Blank" usingCache="true" hImageAlign="Right">
 			<expression><![CDATA[$P{logo} != null ? new java.io.ByteArrayInputStream($P{logo}) : null]]></expression>
 		</element>
 		<property name="com.jaspersoft.studio.unit.height" value="pixel"/>

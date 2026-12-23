@@ -12,6 +12,7 @@ import org.vfeeg.eegfaktura.billing.repos.BillingDocumentFileRepository;
 import org.vfeeg.eegfaktura.billing.repos.FileDataRepository;
 import org.vfeeg.eegfaktura.billing.util.BigDecimalTools;
 import org.vfeeg.eegfaktura.billing.util.ClearingPeriodIdentifierTool;
+import org.vfeeg.eegfaktura.billing.util.CompanyRegisterNumberTools;
 import org.vfeeg.eegfaktura.billing.util.StringTools;
 
 import java.io.InputStream;
@@ -25,8 +26,7 @@ public class BillingPdfService {
 
     private final static DateTimeFormatter dateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd");
 
-    private static JasperReport defaultReport;
-
+    private final JasperReport defaultReport;
     private final BillingDocumentFileRepository billingDocumentFileRepository;
     private final FileDataRepository fileDataRepository;
 
@@ -34,26 +34,18 @@ public class BillingPdfService {
                              FileDataRepository fileDataRepository) {
         this.billingDocumentFileRepository = fileRepository;
         this.fileDataRepository = fileDataRepository;
-    }
-
-    private JasperReport getDefaultReport() {
-        if (defaultReport == null) {
-            try (InputStream defaultTemplateInputStream = new ClassPathResource("BillingDocumentDefaultTemplate.jrxml")
-                    .getInputStream()) {
-                defaultReport = JasperCompileManager.compileReport(defaultTemplateInputStream);
-            } catch (Exception e) {
-                throw new RuntimeException("Failed to create and save PDF for BillingDocument due to "+e.getMessage(), e);
-            }
+        try (InputStream defaultTemplateInputStream = new ClassPathResource("BillingDocumentDefaultTemplate.jrxml")
+                .getInputStream()) {
+            this.defaultReport = JasperCompileManager.compileReport(defaultTemplateInputStream);
+        } catch (Exception e) {
+            throw new IllegalStateException("Failed to compile the PDF template due to " + e.getMessage(), e);
         }
-        return defaultReport;
     }
 
     public BillingDocumentFile createAndSavePDF(final BillingDocument document, final List<BillingDocumentItem> items,
-                                                final Map<String, String> meteringPointNames,
+                                                final Map<String, BillingMasterdata> meteringPoints,
                                                 final UUID headerImageFileDataId, final UUID footerImageFileDataId,
                                                 boolean isPreview)  {
-
-        JasperReport report = getDefaultReport();
 
         //populate parameters map
         HashMap<String,Object> parameters = new HashMap<>();
@@ -67,6 +59,8 @@ public class BillingPdfService {
         parameters.put("issuerMail", document.getIssuerMail());
         parameters.put("issuerWebsite", document.getIssuerWebsite());
         parameters.put("issuerCompanyRegisterNumber", document.getIssuerCompanyRegisterNumber());
+        parameters.put("issuerCompanyRegisterNumberLabel",
+                CompanyRegisterNumberTools.labelFor(document.getIssuerLegalForm()));
         parameters.put("issuerBankCreditorId", document.getIssuerBankCreditorId());
         parameters.put("documentType", BillingDocument.getDocumentTypeName(document.getBillingDocumentType())
                 .toUpperCase());
@@ -81,7 +75,6 @@ public class BillingPdfService {
                 : ""));
         parameters.put("recipientBankOwner", document.getRecipientBankOwner());
         parameters.put("recipientSepaMandateReference", document.getRecipientSepaMandateReference());
-        parameters.put("recipientTaxId", document.getRecipientTaxId());
         parameters.put("recipientVatId", document.getRecipientVatId());
         parameters.put("recipientAddressLine1", document.getRecipientAddressLine1());
         parameters.put("recipientAddressLine2", document.getRecipientAddressLine2());
@@ -123,11 +116,11 @@ public class BillingPdfService {
                 , document.getAfterItemsText()));
 
         parameters.put("items", new JRMapCollectionDataSource(
-                buildGroupedItemRows(items, meteringPointNames)));
+                buildGroupedItemRows(items, meteringPoints)));
 
         byte[] pdfDataBytes;
         try {
-            JasperPrint jprint = JasperFillManager.fillReport(report, parameters, new JREmptyDataSource());
+            JasperPrint jprint = JasperFillManager.fillReport(defaultReport, parameters, new JREmptyDataSource());
             pdfDataBytes = JasperExportManager.exportReportToPdf(jprint);
         } catch (Exception e) {
             throw new RuntimeException("Failed to create report due to "+e.getMessage(), e);
@@ -169,7 +162,7 @@ public class BillingPdfService {
      * <b>...</b> gesetzt.
      */
     ArrayList<Map<String,?>> buildGroupedItemRows(List<BillingDocumentItem> items,
-                                                          Map<String, String> meteringPointNames) {
+                                                          Map<String, BillingMasterdata> meteringPoints) {
         ArrayList<Map<String,?>> rows = new ArrayList<>();
 
         // Bloecke: alle Items mit Zaehlpunkt, sortiert nach ZP-Nummer;
@@ -195,15 +188,9 @@ public class BillingPdfService {
                     .filter(d -> !BigDecimalTools.isNullOrZero(d))
                     .findFirst().orElse(null);
 
-            String name = meteringPointNames != null ? meteringPointNames.get(meteringPointId) : null;
-            StringBuilder header = new StringBuilder("Zählpunkt ").append(meteringPointId);
-            if (!ObjectUtils.isEmpty(name)) {
-                header.append(" - ").append(name);
-            }
-            if (discountPercent != null) {
-                header.append(" (Rabatt ").append(BigDecimalTools.makeGermanString(discountPercent, "%")).append(")");
-            }
-            rows.add(labelOnlyRow("<b>" + escapeStyled(header.toString()) + "</b>", "H"));
+            String header = blockHeader(meteringPointId,
+                    meteringPoints != null ? meteringPoints.get(meteringPointId) : null, discountPercent);
+            rows.add(labelOnlyRow("<b>" + escapeStyled(header) + "</b>", "H"));
 
             BigDecimal netSum = BigDecimal.ZERO;
             BigDecimal vatSum = BigDecimal.ZERO;
@@ -221,7 +208,7 @@ public class BillingPdfService {
                 vatSum = vatSum.add(BigDecimalTools.makeZeroIfNull(item.getVatValueInEuro()));
                 grossSum = grossSum.add(BigDecimalTools.makeZeroIfNull(item.getGrossValue()));
                 // Nur Energiepositionen tragen eine kWh-Menge (Zaehlpunktgebuehr nicht)
-                if (item.getMeteringPointType() != null) {
+                if (BillingService.isEnergyItem(item)) {
                     amountSum = amountSum.add(BigDecimalTools.makeZeroIfNull(item.getAmount()));
                     hasEnergy = true;
                 }
@@ -277,8 +264,32 @@ public class BillingPdfService {
         return ObjectUtils.isEmpty(item.getTariffName()) ? "Energiemenge" : "Tarif: " + item.getTariffName();
     }
 
+    /**
+     * Kopfzeile eines Zaehlpunkt-Blocks: "Zählpunkt <nr> - <Anlagenname> (Anlage-Nr. <nr>, Rabatt <x> %)".
+     * Die Anlage-Nr. stand bis 1.1.0 in den Positionszeilen (platform#265).
+     */
+    static String blockHeader(String meteringPointId, BillingMasterdata meteringPoint, BigDecimal discountPercent) {
+        StringBuilder header = new StringBuilder("Zählpunkt ").append(meteringPointId);
+        String name = meteringPoint != null ? meteringPoint.getMeteringEquipmentName() : null;
+        if (name != null && !name.isBlank()) {
+            header.append(" - ").append(name.trim());
+        }
+        List<String> details = new ArrayList<>();
+        String equipmentNumber = meteringPoint != null ? meteringPoint.getEquipmentNumber() : null;
+        if (equipmentNumber != null && !equipmentNumber.isBlank()) {
+            details.add("Anlage-Nr. " + equipmentNumber.trim());
+        }
+        if (discountPercent != null) {
+            details.add("Rabatt " + BigDecimalTools.makeGermanString(discountPercent, "%"));
+        }
+        if (!details.isEmpty()) {
+            header.append(" (").append(String.join(", ", details)).append(")");
+        }
+        return header.toString();
+    }
+
     private static boolean isMeteringPointFeeItem(BillingDocumentItem item) {
-        return item.getText() != null && item.getText().startsWith(BillingService.ZAEHLPUNKTGEBUEHR_TEXT);
+        return BillingService.itemKind(item) == BillingDocumentItemType.METERING_POINT_FEE;
     }
 
     private static HashMap<String, String> labelOnlyRow(String styledText, String rowType) {
@@ -288,7 +299,6 @@ public class BillingPdfService {
         row.put("pricePerUnit", "");
         row.put("netValue", "");
         row.put("vatPercent", "");
-        row.put("vatValueInEuro", "");
         row.put("grossValue", "");
         row.put("discountPercent", "0,00 %"); // unterdrueckt den "Rabatt:"-Zeilen-Suffix
         row.put("rowType", rowType);          // H=Blockkopf, S=Zwischensumme (grau hinterlegt)
@@ -310,9 +320,8 @@ public class BillingPdfService {
         parameterMap.put("netValue", BigDecimalTools.makeGermanString(billingDocumentItem.getNetValue(), "€"));
         parameterMap.put("discountPercent", BigDecimalTools.makeGermanString(billingDocumentItem.getDiscountPercent(), "%"));
         parameterMap.put("vatPercent", BigDecimalTools.makeGermanString(billingDocumentItem.getVatPercent(), "%"));
-        parameterMap.put("vatValueInEuro", BigDecimalTools.makeGermanString(billingDocumentItem.getVatValueInEuro(), "€"));
         parameterMap.put("grossValue", BigDecimalTools.makeGermanString(billingDocumentItem.getGrossValue(), "€"));
-        if (billingDocumentItem.getMeteringPointType()!=null) {
+        if (BillingService.isEnergyItem(billingDocumentItem)) {
             parameterMap.put("amount", BigDecimalTools.makeGermanString(billingDocumentItem.getAmount(), "kWh"));
         } else {
             parameterMap.put("amount", "");
